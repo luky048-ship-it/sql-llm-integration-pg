@@ -21,24 +21,25 @@ CREATE OR REPLACE FUNCTION test_groq_connection()
 RETURNS text
 LANGUAGE plpython3u
 AS $$
-    import os
-    import sys
-    
-    try:
-        import requests
-        import groq
-    except ImportError as e:
-        return f"Ошибка импорта библиотек: {e}"
+import os
+import sys
 
-    api_key = os.environ.get('GROQ_API_KEY')
-    
-    if not api_key:
-        return "Библиотеки установлены успешно, но GROQ_API_KEY не найден в переменных окружения."
-        
-    # Скрываем часть ключа для безопасности
-    masked_key = f"{api_key[:4]}...{api_key[-4:]}" if len(api_key) > 8 else "***"
-    
-    return f"Успех! Python: {sys.version.split()[0]}, Groq SDK доступен. Ключ: {masked_key}"
+try:
+    import requests
+    import groq
+except ImportError as e:
+    plpy.log(f"Import error in test_groq_connection: {e}")
+    return "Internal error: Failed to load required libraries."
+
+api_key = os.environ.get('GROQ_API_KEY')
+
+if not api_key:
+    return "Библиотеки установлены успешно, но GROQ_API_KEY не найден в переменных окружения."
+
+# Скрываем часть ключа для безопасности
+masked_key = f"{api_key[:4]}...{api_key[-4:]}" if len(api_key) > 8 else "***"
+
+return f"Успех! Python: {sys.version.split()[0]}, Groq SDK доступен. Ключ: {masked_key}"
 $$;
 
 
@@ -47,48 +48,51 @@ CREATE OR REPLACE FUNCTION groq_chat(prompt TEXT, model_name TEXT DEFAULT 'llama
 RETURNS TEXT
 LANGUAGE plpython3u
 AS $$
-    import os
-    import hashlib
-    import plpy
-    
-    try:
-        from groq import Groq
-    except ImportError:
-        plpy.error("Библиотека groq не найдена. Убедитесь, что она установлена.")
+import os
+import hashlib
+import plpy
 
-    api_key = os.environ.get('GROQ_API_KEY')
-    if not api_key:
-        plpy.error("Переменная окружения GROQ_API_KEY не задана.")
+try:
+    from groq import Groq
+except ImportError as e:
+    plpy.log(f"ImportError: {e}")
+    plpy.error("Internal error: required library missing.")
 
-    cache_string = model_name + prompt
-    prompt_hash = hashlib.md5(cache_string.encode('utf-8')).hexdigest()
+api_key = os.environ.get('GROQ_API_KEY')
+if not api_key:
+    plpy.log("GROQ_API_KEY environment variable is not set.")
+    plpy.error("Internal error: configuration missing.")
 
-    plan = plpy.prepare("SELECT response FROM llm_cache WHERE prompt_hash = $1 AND model_name = $2 LIMIT 1",["text", "text"])
-    rv = plpy.execute(plan,[prompt_hash, model_name])
-    
-    if len(rv) > 0:
-        plpy.notice(f"Groq API: Результат взят из кэша (хэш: {prompt_hash[:8]})")
-        return rv[0]["response"]
+cache_string = model_name + prompt
+prompt_hash = hashlib.md5(cache_string.encode('utf-8')).hexdigest()
 
-    try:
-        client = Groq(api_key=api_key)
-        chat_completion = client.chat.completions.create(
-            messages=[{"role": "user", "content": prompt}],
-            model=model_name,
-        )
-        response_text = chat_completion.choices[0].message.content
-        
-        insert_plan = plpy.prepare(
-            "INSERT INTO llm_cache (prompt_hash, model_name, response) VALUES ($1, $2, $3)", 
-            ["text", "text", "text"]
-        )
-        plpy.execute(insert_plan,[prompt_hash, model_name, response_text])
-        
-        plpy.notice("Groq API: Запрос успешно выполнен и сохранен в кэш.")
-        return response_text
+plan = plpy.prepare("SELECT response FROM llm_cache WHERE prompt_hash = $1 AND model_name = $2 LIMIT 1",["text", "text"])
+rv = plpy.execute(plan,[prompt_hash, model_name])
 
-    except Exception as e:
-        plpy.error(f"Ошибка при обращении к Groq API: {e}")
+if len(rv) > 0:
+    plpy.notice(f"Groq API: Результат взят из кэша (хэш: {prompt_hash[:8]})")
+    return rv[0]["response"]
+
+try:
+    client = Groq(api_key=api_key)
+    chat_completion = client.chat.completions.create(
+        messages=[{"role": "user", "content": prompt}],
+        model=model_name,
+    )
+    response_text = chat_completion.choices[0].message.content
+
+    insert_plan = plpy.prepare(
+        "INSERT INTO llm_cache (prompt_hash, model_name, response) VALUES ($1, $2, $3)",
+        ["text", "text", "text"]
+    )
+    plpy.execute(insert_plan,[prompt_hash, model_name, response_text])
+
+    plpy.notice("Groq API: Запрос успешно выполнен и сохранен в кэш.")
+    return response_text
+
+except Exception as e:
+    plpy.log(f"Groq API error: {e}")
+    plpy.error("An error occurred while communicating with the LLM API. Check server logs for details.")
 $$;
 
 
@@ -97,28 +101,29 @@ CREATE OR REPLACE FUNCTION generate_embedding(text_to_embed TEXT)
 RETURNS vector(384) 
 LANGUAGE plpython3u
 AS $$
-    import plpy
-    
-    # GD (Global Dictionary) кэширует модель в памяти между вызовами
-    if "embed_model" not in GD:
-        try:
-            from sentence_transformers import SentenceTransformer
-            model_name = 'paraphrase-multilingual-MiniLM-L12-v2'
-            
-            plpy.notice(f"Загрузка ML модели: {model_name} ...")
-            GD["embed_model"] = SentenceTransformer(model_name)
-            plpy.notice("ML Модель успешно загружена в RAM сервера СУБД.")
-        except ImportError:
-            plpy.error("Библиотека sentence-transformers не найдена. Проверьте Dockerfile.")
-        except Exception as e:
-            plpy.error(f"Ошибка при загрузке модели: {e}")
-            
-    # Забираем модель из памяти и векторизуем
-    model = GD["embed_model"]
-    
-    # encode возвращает numpy array, конвертируем в обычный Python list
-    embedding = model.encode(text_to_embed)
-    return embedding.tolist()
+import plpy
+
+# GD (Global Dictionary) кэширует модель в памяти между вызовами
+if "embed_model" not in GD:
+    try:
+        from sentence_transformers import SentenceTransformer
+        model_name = 'paraphrase-multilingual-MiniLM-L12-v2'
+
+        plpy.notice(f"Загрузка ML модели: {model_name} ...")
+        GD["embed_model"] = SentenceTransformer(model_name)
+        plpy.notice("ML Модель успешно загружена в RAM сервера СУБД.")
+    except ImportError:
+        plpy.error("Required library 'sentence-transformers' is missing.")
+    except Exception as e:
+        plpy.log(f"Model load error: {e}")
+        plpy.error("An internal error occurred during model initialization.")
+
+# Забираем модель из памяти и векторизуем
+model = GD["embed_model"]
+
+# encode возвращает numpy array, конвертируем в обычный Python list
+embedding = model.encode(text_to_embed)
+return embedding.tolist()
 $$;
 
 
@@ -158,11 +163,14 @@ BEGIN
             VALUES (row_record.review_id, row_record.review_score, row_record.review_comment_message, v_embedding);
             counter := counter + 1;
         EXCEPTION WHEN OTHERS THEN
-            RAISE NOTICE 'Ошибка при обработке отзыва %: %', row_record.review_id, SQLERRM;
+            -- Log the detailed error to the server log
+            RAISE LOG 'Error processing review %: % (SQLSTATE: %)', row_record.review_id, SQLERRM, SQLSTATE;
+            -- Notify user without leaking details
+            RAISE WARNING 'Error processing review %: check server logs for details', row_record.review_id;
             CONTINUE;
         END;
     END LOOP;
-    
+
     IF counter > 0 THEN
         RAISE NOTICE 'Успешно векторизовано отзывов в этой пачке: %', counter;
     ELSE
@@ -177,40 +185,41 @@ CREATE OR REPLACE FUNCTION ask_olist(user_question TEXT, knn_limit INTEGER DEFAU
 RETURNS TEXT
 LANGUAGE plpython3u
 AS $$
-    import plpy
+import plpy
 
-    # 1. Векторизуем вопрос
-    try:
-        embed_plan = plpy.prepare("SELECT generate_embedding($1) AS q_vector", ["text"])
-        q_vector_result = plpy.execute(embed_plan, [user_question])
-        if not q_vector_result:
-            return "Ошибка генерации вектора вопроса."
-        question_vector = q_vector_result[0]["q_vector"]
-    except Exception as e:
-        return f"Ошибка при векторизации вопроса: {e}"
+# 1. Векторизуем вопрос
+try:
+    embed_plan = plpy.prepare("SELECT generate_embedding($1) AS q_vector", ["text"])
+    q_vector_result = plpy.execute(embed_plan, [user_question])
+    if not q_vector_result:
+        return "Internal error: Failed to generate question vector."
+    question_vector = q_vector_result[0]["q_vector"]
+except Exception as e:
+    plpy.log(f"Vectorization error in ask_olist: {e}")
+    return "An error occurred during question processing."
 
-    # 2. Поиск похожих отзывов (ИСПРАВЛЕНО ЗДЕСЬ)
-    search_sql = """
-        SELECT review_text, review_score 
-        FROM review_embeddings 
-        ORDER BY embedding <=> $1::vector 
-        LIMIT $2;
-    """
-    
-    search_plan = plpy.prepare(search_sql, ["vector", "int4"])
-    search_results = plpy.execute(search_plan, [question_vector, knn_limit])
+# 2. Поиск похожих отзывов (ИСПРАВЛЕНО ЗДЕСЬ)
+search_sql = """
+    SELECT review_text, review_score
+    FROM review_embeddings
+    ORDER BY embedding <=> $1::vector
+    LIMIT $2;
+"""
 
-    if not search_results:
-         return "Я пока не нашел похожих отзывов в базе. Попробуйте запустить CALL vectorize_reviews(100); чтобы добавить данные."
+search_plan = plpy.prepare(search_sql, ["vector", "int4"])
+search_results = plpy.execute(search_plan, [question_vector, knn_limit])
 
-    # 3. Формируем контекст
-    context_text = ""
-    for idx, row in enumerate(search_results):
-        txt = row['review_text'].replace('\n', ' ')
-        context_text += f"- Отзыв (оценка {row['review_score']}): {txt}\n"
-         
-    # 4. Формируем промпт для LLM
-    prompt = f"""You are a helpful assistant for an e-commerce platform.
+if not search_results:
+     return "Я пока не нашел похожих отзывов в базе. Попробуйте запустить CALL vectorize_reviews(100); чтобы добавить данные."
+
+# 3. Формируем контекст
+context_text = ""
+for idx, row in enumerate(search_results):
+    txt = row['review_text'].replace('\n', ' ')
+    context_text += f"- Отзыв (оценка {row['review_score']}): {txt}\n"
+
+# 4. Формируем промпт для LLM
+prompt = f"""You are a helpful assistant for an e-commerce platform.
 Use the following customer reviews to answer the user's question.
 If the reviews do not contain the answer, say so politely.
 ALWAYS answer in Russian.
@@ -222,11 +231,12 @@ User question: {user_question}
 
 Answer:"""
 
-    # 5. Вызов LLM
-    try:
-        chat_plan = plpy.prepare("SELECT groq_chat($1) AS llm_answer", ["text"])
-        chat_result = plpy.execute(chat_plan, [prompt])
-        return chat_result[0]["llm_answer"]
-    except Exception as e:
-        return f"Ошибка обращения к нейросети: {e}"
+# 5. Вызов LLM
+try:
+    chat_plan = plpy.prepare("SELECT groq_chat($1) AS llm_answer", ["text"])
+    chat_result = plpy.execute(chat_plan, [prompt])
+    return chat_result[0]["llm_answer"]
+except Exception as e:
+    plpy.log(f"LLM call error in ask_olist: {e}")
+    return "An error occurred while getting response from the AI assistant."
 $$;
